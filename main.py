@@ -1,543 +1,874 @@
-"""stocks-race-24h combo bot (reviser rewrite).
-
-Raw NDJSON protocol agent-fun/bars-replay/v1 on stdin/stdout:
-read the hello line once, answer every batch with one reply that
-echoes the batch seq, stop on done. Each batch carries one bar per
-symbol (a symbol may be absent for a minute), the fills of the orders
-sent on the previous batch, and the account. Orders decided on a
-batch fill at the open of the next bar.
-
-Strategy: two long-only sleeves sharing one book (max 3 positions,
-one per symbol). The trend sleeve (EMA20/EMA80 + 120-bar return +
-volatility floor, 45% size, one pyramid, one partial take-profit,
-trailing/hard/time exits) has entry priority over the mean-reversion
-sleeve (z-score of the 60-bar window + Wilder RSI14, 25% size).
-Every indicator is causal: it uses only bars up to the current bar.
-Deterministic, standard library only, no file writes, no network,
-no wall clock, no randomness.
+"""stocks-race-24h bot v2: combo strategy (trend + mean-reversion sleeves),
+raw agent-fun/bars-replay/v1 protocol. Reads hello/batch/done NDJSON on
+stdin, writes one reply per batch on stdout. Deterministic: no clock,
+no network, no file writes, no randomness.
 """
-
 import json
-import math
 import sys
 
 TOTAL_BARS = 1440
-END_BLOCK_BARS = 90
-COOLDOWN_BARS = 5
-MAX_POSITIONS = 3
-MAX_ORDERS_PER_REPLY = 16
-MAX_SLIPPAGE_BPS = 60
-MIN_NOTIONAL = 1000000  # 1 USDC in quote units (quote scale 6)
-POSITION_CAP_BPS = 4900  # a buy may take a position to at most 49% of equity
 
-TREND_FAST = 20
-TREND_SLOW = 80
-TREND_RET_N = 120
-TREND_RET_MIN = 0.005
-TREND_MIN_VOL = 0.002
-TREND_SIZE_BPS = 4500
-TREND_PYRAMID_AT = 0.008
-TREND_PYRAMID_BPS = 2000
-TREND_PARTIAL_AT = 0.02
-TREND_TRAIL = 0.012
-TREND_HARD_STOP = 0.01
-TREND_MAX_HOLD = 720
+import math
 
-MR_WINDOW = 60
-MR_Z_ENTRY = -1.8
-MR_Z_EXIT = -0.2
-MR_RSI_PERIOD = 14
-MR_RSI_ENTRY = 38.0
-MR_RSI_EXIT = 55.0
-MR_TREND_N = 240
-MR_TREND_MIN = -0.01
-MR_MIN_VOL = 0.002
-MR_SIZE_BPS = 2500
-MR_HARD_STOP = 0.007
-MR_MAX_HOLD = 180
-
-SYMBOL_ORDER = ("NVDAX", "QQQX", "SPYX", "TSLAX")
-SLEEVE_TREND = "trend"
-SLEEVE_MR = "mr"
+SYMBOLS = ["NVDAX", "QQQX", "SPYX", "TSLAX"]
+MIN_NOTIONAL = 1_000_000
+QTY_SCALE = 8
+PRICE_SCALE = 7
+QUOTE_SCALE = 6
 
 
-def window_mean(values):
-    return sum(values) / len(values)
-
-
-def window_stdev(values):
-    """Population standard deviation of a non-empty list."""
-    mean = window_mean(values)
-    return math.sqrt(sum((v - mean) * (v - mean) for v in values) / len(values))
-
-
-def trailing_return(closes, span):
-    """close / closes[-span] - 1, or None while history is short."""
-    if len(closes) < span:
+def unit_cost_price(qty, cost):
+    if qty <= 0:
         return None
-    past = closes[-span]
-    if past == 0.0:
-        return None
-    return closes[-1] / past - 1.0
+    return cost * 10 ** (QTY_SCALE + PRICE_SCALE) / (qty * 10**QUOTE_SCALE)
 
 
-class SymbolState:
-    """Per-symbol causal indicator state plus open-position bookkeeping."""
+class Base:
+    def __init__(self, p):
+        self.p = p
+        self.closes = {s: [] for s in SYMBOLS}
+        self.highs = {s: [] for s in SYMBOLS}
+        self.lows = {s: [] for s in SYMBOLS}
+        self.cooldown_until = {s: -1 for s in SYMBOLS}
+        self.entry_seq = {}
+        self.peak_close = {}
 
-    def __init__(self, symbol, price_scale, qty_scale):
-        self.symbol = symbol
-        self.price_scale = price_scale
-        self.qty_scale = qty_scale
-        self.closes = []  # float USDC closes, one per bar seen
-        self.last_close_int = None
-        self.has_bar = False
-        # EMA state (seeded with the first close)
-        self.ema_fast = None
-        self.ema_slow = None
-        # Wilder RSI state
-        self.prev_close = None
-        self.rsi_changes = 0
-        self.rsi_gain_sum = 0.0
-        self.rsi_loss_sum = 0.0
-        self.avg_gain = None
-        self.avg_loss = None
-        # position meta (None while flat)
-        self.sleeve = None
-        self.entry_seq = None
-        self.peak_close_int = None
-        self.pyramided = False
-        self.partialed = False
-        self.last_close_seq = None  # seq where the last position closed
+    def _ingest(self, ctx):
+        for sym in SYMBOLS:
+            bar = ctx["bars"].get(sym)
+            if bar is not None:
+                self.closes[sym].append(float(bar["c"]))
+                self.highs[sym].append(float(bar["h"]))
+                self.lows[sym].append(float(bar["l"]))
 
-    def on_bar(self, close_int):
-        close = close_int / (10 ** self.price_scale)
-        self.closes.append(close)
-        self.last_close_int = close_int
-        self.has_bar = True
-        # EMA update, current bar included
-        if self.ema_fast is None:
-            self.ema_fast = close
-            self.ema_slow = close
-        else:
-            kf = 2.0 / (TREND_FAST + 1)
-            ks = 2.0 / (TREND_SLOW + 1)
-            self.ema_fast = kf * close + (1.0 - kf) * self.ema_fast
-            self.ema_slow = ks * close + (1.0 - ks) * self.ema_slow
-        # Wilder RSI update
-        if self.prev_close is not None:
-            change = close - self.prev_close
-            gain = change if change > 0.0 else 0.0
-            loss = -change if change < 0.0 else 0.0
-            self.rsi_changes += 1
-            if self.avg_gain is None:
-                self.rsi_gain_sum += gain
-                self.rsi_loss_sum += loss
-                if self.rsi_changes == MR_RSI_PERIOD:
-                    self.avg_gain = self.rsi_gain_sum / MR_RSI_PERIOD
-                    self.avg_loss = self.rsi_loss_sum / MR_RSI_PERIOD
-            else:
-                n = MR_RSI_PERIOD
-                self.avg_gain = (self.avg_gain * (n - 1) + gain) / n
-                self.avg_loss = (self.avg_loss * (n - 1) + loss) / n
-        self.prev_close = close
-        # trailing peak follows the close while a position is open
-        if self.sleeve is not None and self.peak_close_int is not None:
-            if close_int > self.peak_close_int:
-                self.peak_close_int = close_int
-
-    def rsi(self):
-        if self.avg_gain is None or self.avg_loss is None:
+    def _ret(self, sym, n):
+        cs = self.closes[sym]
+        if len(cs) <= n:
             return None
-        total = self.avg_gain + self.avg_loss
-        if total == 0.0:
-            return 50.0
-        return 100.0 * self.avg_gain / total
+        return cs[-1] / cs[-1 - n] - 1.0
 
-    def window_stats(self):
-        """(sma, stdev) over the last MR_WINDOW closes, or (None, None)."""
-        if len(self.closes) < MR_WINDOW:
-            return None, None
-        window = self.closes[-MR_WINDOW:]
-        return window_mean(window), window_stdev(window)
-
-    def vol_ratio(self, stdev):
-        if stdev is None or not self.closes or self.closes[-1] == 0.0:
+    def _sma(self, sym, n):
+        cs = self.closes[sym]
+        if len(cs) < n:
             return None
-        return stdev / self.closes[-1]
+        return sum(cs[-n:]) / n
 
-    def open_position(self, sleeve, seq):
-        self.sleeve = sleeve
-        self.entry_seq = seq
-        self.peak_close_int = self.last_close_int
-        self.pyramided = False
-        self.partialed = False
-
-    def close_position(self, seq):
-        self.sleeve = None
-        self.entry_seq = None
-        self.peak_close_int = None
-        self.pyramided = False
-        self.partialed = False
-        self.last_close_seq = seq
-
-    def in_cooldown(self, seq):
-        if self.last_close_seq is None:
-            return False
-        return seq - self.last_close_seq <= COOLDOWN_BARS
-
-
-class ComboBot:
-    def __init__(self, hello):
-        self.quote_scale = int(hello["capital"]["quote_scale"])
-        self.states = {}
-        hello_symbols = []
-        for item in hello["symbols"]:
-            sym = item["symbol"]
-            hello_symbols.append(sym)
-            self.states[sym] = SymbolState(
-                sym, int(item["price_scale"]), int(item["qty_scale"])
-            )
-        ordered = [s for s in SYMBOL_ORDER if s in self.states]
-        ordered.extend(s for s in hello_symbols if s not in ordered)
-        self.order = ordered
-        self.order_counter = 0
-        self.pending = {}  # client_id -> (symbol, kind, sleeve)
-        self.pending_entry_sleeve = {}  # symbol -> sleeve of an unfilled entry buy
-
-    # ----- account helpers -------------------------------------------------
-    def position_value(self, state, qty):
-        """Position value in quote units at the latest close."""
-        if qty <= 0 or state.last_close_int is None:
-            return 0
-        divisor = 10 ** (state.qty_scale + state.price_scale - self.quote_scale)
-        return qty * state.last_close_int // divisor
-
-    def position_pnl(self, state, qty, cost):
-        """Return vs average cost price, at the latest close (float)."""
-        if qty <= 0 or cost <= 0 or state.last_close_int is None:
+    def _stdev(self, sym, n):
+        cs = self.closes[sym]
+        if len(cs) < n:
             return None
-        avg_price_int = cost * (10 ** (state.qty_scale + state.price_scale)) / (
-            qty * (10 ** self.quote_scale)
-        )
-        if avg_price_int == 0.0:
-            return None
-        return state.last_close_int / avg_price_int - 1.0
+        m = sum(cs[-n:]) / n
+        var = sum((x - m) ** 2 for x in cs[-n:]) / n
+        return math.sqrt(var)
 
-    def buy_notional(self, equity, cash_left, size_bps, state, held_qty):
-        cap_room = equity * POSITION_CAP_BPS // 10000 - self.position_value(
-            state, held_qty
-        )
-        wanted = equity * size_bps // 10000
-        notional = min(wanted, cap_room, cash_left)
+    def _buy_order(self, ctx, sym, spent):
+        p = self.p
+        equity = ctx["equity"]
+        cash = ctx["cash"] - spent
+        if cash < MIN_NOTIONAL:
+            return None
+        notional = int(equity * p["size_frac"])
+        held_val = 0
+        pos = ctx["positions"].get(sym)
+        if pos and pos[0] > 0:
+            bar = ctx["latest"][sym]
+            held_val = pos[0] * bar["c"] * 10**QUOTE_SCALE // 10 ** (QTY_SCALE + PRICE_SCALE)
+        room = int(equity * 0.49) - held_val
+        notional = min(notional, room, cash)
         if notional < MIN_NOTIONAL:
             return None
-        return notional
+        return {"side": "buy", "symbol": sym, "amount": notional, "bps": p["max_slip_bps"]}
 
-    # ----- per-batch decision ----------------------------------------------
-    def decide(self, batch):
-        # Input guards: a malformed bar or account field must never crash
-        # the bot (a crash fails the whole run). Bad bars are skipped,
-        # missing account numbers default to zero, and a symbol with no
-        # bar in this batch simply takes no decision this bar.
-        try:
-            seq = int(batch.get("seq", 0))
-        except (TypeError, ValueError):
-            seq = 0
-        for state in self.states.values():
-            state.has_bar = False
-        bars = batch.get("bars", [])
-        if isinstance(bars, list):
-            for bar in bars:
-                if not isinstance(bar, dict):
-                    continue
-                state = self.states.get(bar.get("symbol"))
-                if state is None:
-                    continue
-                try:
-                    close_int = int(bar["c"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if close_int <= 0:
-                    continue
-                state.on_bar(close_int)
+    def _sell_order(self, ctx, sym):
+        pos = ctx["positions"].get(sym)
+        if not pos or pos[0] <= 0:
+            return None
+        return {"side": "sell", "symbol": sym, "amount": pos[0], "bps": self.p["max_slip_bps"]}
 
-        account = batch.get("account", {})
-        if not isinstance(account, dict):
-            account = {}
-        try:
-            cash = int(account.get("cash_quote_units", 0))
-        except (TypeError, ValueError):
-            cash = 0
-        try:
-            equity = int(account.get("equity_quote_units", 0))
-        except (TypeError, ValueError):
-            equity = 0
-        held = {}
-        positions = account.get("positions", [])
-        if isinstance(positions, list):
-            for pos in positions:
-                if not isinstance(pos, dict):
-                    continue
-                try:
-                    qty = int(pos["qty"])
-                    cost = int(pos["cost_quote_units"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if qty > 0 and pos.get("symbol") in self.states:
-                    held[pos["symbol"]] = (qty, cost)
+    def _track_entries(self, ctx):
+        for sym in SYMBOLS:
+            pos = ctx["positions"].get(sym)
+            held = pos is not None and pos[0] > 0
+            if held and sym not in self.entry_seq:
+                self.entry_seq[sym] = ctx["seq"]
+                self.peak_close[sym] = self.closes[sym][-1] if self.closes[sym] else 0.0
+            if held and self.closes[sym]:
+                if self.closes[sym][-1] > self.peak_close.get(sym, 0.0):
+                    self.peak_close[sym] = self.closes[sym][-1]
+            if not held and sym in self.entry_seq:
+                del self.entry_seq[sym]
+                self.peak_close.pop(sym, None)
+                self.cooldown_until[sym] = ctx["seq"] + self.p.get("cooldown", 15)
 
-        # confirm last reply's orders from this batch's fills
-        fills = batch.get("fills", [])
-        if not isinstance(fills, list):
-            fills = []
-        for fill in fills:
-            if not isinstance(fill, dict):
-                continue
-            info = self.pending.pop(fill.get("client_id"), None)
-            if info is None:
-                continue
-            sym, kind, _sleeve = info
-            state = self.states.get(sym)
-            if state is None:
-                continue
-            if fill.get("status") == "filled":
-                if kind == "pyramid":
-                    state.pyramided = True
-                elif kind == "partial":
-                    state.partialed = True
-            else:
-                if kind == "entry":
-                    self.pending_entry_sleeve.pop(sym, None)
+    def _pnl_frac(self, ctx, sym):
+        pos = ctx["positions"].get(sym)
+        if not pos or pos[0] <= 0 or not self.closes[sym]:
+            return None
+        uc = unit_cost_price(pos[0], pos[1])
+        if uc is None or uc <= 0:
+            return None
+        return self.closes[sym][-1] / uc - 1.0
 
-        # sync position meta with the account
-        for sym in self.order:
-            state = self.states[sym]
-            if sym in held and state.sleeve is None:
-                sleeve = self.pending_entry_sleeve.pop(sym, SLEEVE_TREND)
-                state.open_position(sleeve, seq)
-            elif sym not in held and state.sleeve is not None:
-                state.close_position(seq)
+    def _can_enter(self, ctx, sym):
+        if ctx["seq"] > ctx["last_seq"] - self.p.get("end_block", 90):
+            return False
+        if ctx["seq"] <= self.cooldown_until[sym]:
+            return False
+        held = sum(1 for s in SYMBOLS if ctx["positions"].get(s, (0, 0))[0] > 0)
+        if held >= self.p["max_positions"]:
+            return False
+        return True
 
-        sells = []  # (symbol, qty, kind)
-        sold_symbols = set()
-        pyramid_buys = []  # (symbol, size_bps)
 
-        # exits and partials first, in symbol order
-        for sym in self.order:
-            if sym not in held:
-                continue
-            state = self.states[sym]
-            if not state.has_bar:
-                continue
-            qty, cost = held[sym]
-            pnl = self.position_pnl(state, qty, cost)
-            hold = seq - state.entry_seq if state.entry_seq is not None else 0
-            close = state.closes[-1]
-            sma, stdev = state.window_stats()
-            full_exit = False
-            if state.sleeve == SLEEVE_TREND:
-                if (
-                    state.peak_close_int is not None
-                    and state.last_close_int <= state.peak_close_int * (1.0 - TREND_TRAIL)
-                ):
-                    full_exit = True
-                elif pnl is not None and pnl <= -TREND_HARD_STOP:
-                    full_exit = True
-                elif hold >= TREND_MAX_HOLD:
-                    full_exit = True
-            else:  # mean-reversion sleeve owns the exit
-                rsi = state.rsi()
-                if stdev is not None and stdev > 0.0 and sma is not None:
-                    if (close - sma) / stdev >= MR_Z_EXIT:
-                        full_exit = True
-                if not full_exit and rsi is not None and rsi >= MR_RSI_EXIT:
-                    full_exit = True
-                if not full_exit and sma is not None and close >= sma:
-                    full_exit = True
-                if not full_exit and pnl is not None and pnl <= -MR_HARD_STOP:
-                    full_exit = True
-                if not full_exit and hold >= MR_MAX_HOLD:
-                    full_exit = True
-            if full_exit:
-                sells.append((sym, qty, "exit"))
-                sold_symbols.add(sym)
-                continue
-            if state.sleeve == SLEEVE_TREND and pnl is not None:
-                if not state.partialed and pnl >= TREND_PARTIAL_AT:
-                    half = qty // 2
-                    if half > 0:
-                        sells.append((sym, half, "partial"))
-                        sold_symbols.add(sym)
-                        continue
-                if (
-                    not state.pyramided
-                    and pnl >= TREND_PYRAMID_AT
-                    and state.ema_fast is not None
-                    and state.ema_slow is not None
-                    and state.ema_fast > state.ema_slow
-                ):
-                    pyramid_buys.append(sym)
+class Momentum(Base):
+    """Multi-lookback trend: EMA fast>slow cross + ret filters; trailing + hard stop."""
 
-        buys = []  # (symbol, notional, kind, sleeve)
-        cash_left = cash
-        entries_blocked = seq > TOTAL_BARS - 1 - END_BLOCK_BARS
-        full_exits = sum(1 for _sym, _qty, kind in sells if kind == "exit")
-        open_after_sells = len(held) - full_exits
+    def __init__(self, p):
+        super().__init__(p)
+        self.ema_fast = {s: None for s in SYMBOLS}
+        self.ema_slow = {s: None for s in SYMBOLS}
+        self.prev_gap = {s: None for s in SYMBOLS}
 
-        def try_buy(sym, size_bps, kind, sleeve):
-            nonlocal cash_left
-            state = self.states[sym]
-            held_qty = held[sym][0] if sym in held else 0
-            notional = self.buy_notional(equity, cash_left, size_bps, state, held_qty)
-            if notional is None:
-                return False
-            buys.append((sym, notional, kind, sleeve))
-            cash_left -= notional
-            return True
+    def _ema_update(self, sym, price, span, cur):
+        if cur is None:
+            return price
+        k = 2.0 / (span + 1)
+        return cur + k * (price - cur)
 
-        # pyramids on trend positions
-        if not entries_blocked:
-            for sym in pyramid_buys:
-                if sym in sold_symbols:
-                    continue
-                try_buy(sym, TREND_PYRAMID_BPS, "pyramid", SLEEVE_TREND)
-
-        # new entries: trend sleeve first, then mean-reversion
-        def entry_room():
-            return open_after_sells + sum(1 for b in buys if b[2] == "entry")
-
-        if not entries_blocked:
-            for sym in self.order:
-                if sym in held or sym in sold_symbols:
-                    continue
-                if entry_room() >= MAX_POSITIONS:
-                    break
-                state = self.states[sym]
-                if not state.has_bar or state.in_cooldown(seq):
-                    continue
-                if state.ema_fast is None or state.ema_slow is None:
-                    continue
-                if not state.ema_fast > state.ema_slow:
-                    continue
-                ret = trailing_return(state.closes, TREND_RET_N)
-                if ret is None or ret < TREND_RET_MIN:
-                    continue
-                ret240 = trailing_return(state.closes, MR_TREND_N)
-                if ret240 is None or ret240 < 0.0:
-                    continue
-                _sma, stdev = state.window_stats()
-                vol = state.vol_ratio(stdev)
-                if vol is None or vol < TREND_MIN_VOL:
-                    continue
-                if try_buy(sym, TREND_SIZE_BPS, "entry", SLEEVE_TREND):
-                    self.pending_entry_sleeve[sym] = SLEEVE_TREND
-            for sym in self.order:
-                if sym in held or sym in sold_symbols:
-                    continue
-                if any(b[0] == sym for b in buys):
-                    continue
-                if entry_room() >= MAX_POSITIONS:
-                    break
-                state = self.states[sym]
-                if not state.has_bar or state.in_cooldown(seq):
-                    continue
-                sma, stdev = state.window_stats()
-                if sma is None or stdev is None or stdev <= 0.0:
-                    continue
-                close = state.closes[-1]
-                if (close - sma) / stdev > MR_Z_ENTRY:
-                    continue
-                rsi = state.rsi()
-                if rsi is None or rsi > MR_RSI_ENTRY:
-                    continue
-                ret = trailing_return(state.closes, MR_TREND_N)
-                if ret is None or ret < MR_TREND_MIN:
-                    continue
-                vol = state.vol_ratio(stdev)
-                if vol is None or vol < MR_MIN_VOL:
-                    continue
-                if try_buy(sym, MR_SIZE_BPS, "entry", SLEEVE_MR):
-                    self.pending_entry_sleeve[sym] = SLEEVE_MR
-
-        # reply: sells first, then buys, each in symbol order. The
-        # 16-order cap is applied to the spec list BEFORE client ids
-        # are assigned, so a capped order never consumes an id or
-        # leaves a stale pending entry behind.
-        rank = {sym: i for i, sym in enumerate(self.order)}
-        sells.sort(key=lambda item: rank[item[0]])
-        buys.sort(key=lambda item: rank[item[0]])
-        specs = []
-        for sym, qty, kind in sells:
-            if qty > 0:
-                specs.append(("sell", sym, qty, kind, None))
-        for sym, notional, kind, sleeve in buys:
-            if notional >= MIN_NOTIONAL:
-                specs.append(("buy", sym, notional, kind, sleeve))
+    def decide(self, ctx):
+        p = self.p
+        self._ingest(ctx)
+        self._track_entries(ctx)
         orders = []
-        for side, sym, amount, kind, sleeve in specs[:MAX_ORDERS_PER_REPLY]:
-            self.order_counter += 1
-            client_id = "o%d" % self.order_counter
-            if side == "sell":
-                orders.append(
-                    {
-                        "side": "sell",
-                        "client_id": client_id,
-                        "symbol": sym,
-                        "qty": str(amount),
-                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                    }
+        spent = 0
+        for sym in SYMBOLS:
+            cs = self.closes[sym]
+            if not cs:
+                continue
+            price = cs[-1]
+            self.ema_fast[sym] = self._ema_update(sym, price, p["fast"], self.ema_fast[sym])
+            self.ema_slow[sym] = self._ema_update(sym, price, p["slow"], self.ema_slow[sym])
+        for sym in SYMBOLS:
+            cs = self.closes[sym]
+            if len(cs) < p["slow"] + 2:
+                self.prev_gap[sym] = None
+                continue
+            gap = self.ema_fast[sym] - self.ema_slow[sym]
+            prev = self.prev_gap[sym]
+            held = ctx["positions"].get(sym, (0, 0))[0] > 0
+            if held:
+                pnl = self._pnl_frac(ctx, sym)
+                peak = self.peak_close.get(sym, cs[-1])
+                trail = cs[-1] / peak - 1.0 if peak > 0 else 0.0
+                trail_lim = p["trail_stop"]
+                if pnl is not None and pnl >= p.get("tighten_at", 99.0):
+                    trail_lim = p.get("trail_tight", trail_lim)
+                exit_now = (
+                    (prev is not None and prev > 0 and gap <= 0)
+                    or trail <= -trail_lim
+                    or (pnl is not None and pnl <= -p["hard_stop"])
+                    or (ctx["seq"] - self.entry_seq.get(sym, ctx["seq"]) >= p["max_hold"])
                 )
+                if exit_now:
+                    o = self._sell_order(ctx, sym)
+                    if o:
+                        orders.append(o)
             else:
-                orders.append(
-                    {
-                        "side": "buy",
-                        "client_id": client_id,
-                        "symbol": sym,
-                        "notional_quote_units": str(amount),
-                        "max_slippage_bps": MAX_SLIPPAGE_BPS,
-                    }
+                if p.get("entry_mode", "cross") == "state":
+                    cross_up = gap > 0
+                else:
+                    cross_up = prev is not None and prev <= 0 and gap > 0
+                r_short = self._ret(sym, p["ret_short"])
+                r_long = self._ret(sym, p["ret_long"])
+                sd = self._stdev(sym, 60)
+                vol_ok = sd is not None and cs[-1] > 0 and (sd / cs[-1]) >= p.get("min_vol", 0.0)
+                regime_ok = True
+                if p.get("regime_n"):
+                    sma_r = self._sma(sym, p["regime_n"])
+                    regime_ok = sma_r is not None and cs[-1] > sma_r
+                if (
+                    cross_up
+                    and r_short is not None
+                    and r_short >= p["ret_short_min"]
+                    and r_long is not None
+                    and r_long >= p["ret_long_min"]
+                    and vol_ok
+                    and regime_ok
+                    and self._can_enter(ctx, sym)
+                ):
+                    o = self._buy_order(ctx, sym, spent)
+                    if o:
+                        orders.append(o)
+                        spent += o["amount"]
+            self.prev_gap[sym] = gap
+        return orders
+
+
+class MeanRev(Base):
+    """Z-score dip buying with RSI confirmation and trend guard."""
+
+    def __init__(self, p):
+        super().__init__(p)
+        self.rsi_gain = {s: None for s in SYMBOLS}
+        self.rsi_loss = {s: None for s in SYMBOLS}
+        self.rsi_val = {s: None for s in SYMBOLS}
+        self.prev_close = {s: None for s in SYMBOLS}
+
+    def _rsi_update(self, sym, price):
+        n = self.p["rsi_n"]
+        prev = self.prev_close[sym]
+        self.prev_close[sym] = price
+        if prev is None:
+            return
+        ch = price - prev
+        gain = ch if ch > 0 else 0.0
+        loss = -ch if ch < 0 else 0.0
+        if self.rsi_gain[sym] is None:
+            self.rsi_gain[sym] = gain
+            self.rsi_loss[sym] = loss
+        else:
+            self.rsi_gain[sym] = (self.rsi_gain[sym] * (n - 1) + gain) / n
+            self.rsi_loss[sym] = (self.rsi_loss[sym] * (n - 1) + loss) / n
+        g, l = self.rsi_gain[sym], self.rsi_loss[sym]
+        self.rsi_val[sym] = 50.0 if (g + l) == 0 else 100.0 * g / (g + l)
+
+    def decide(self, ctx):
+        p = self.p
+        self._ingest(ctx)
+        self._track_entries(ctx)
+        for sym in SYMBOLS:
+            if self.closes[sym]:
+                self._rsi_update(sym, self.closes[sym][-1])
+        orders = []
+        spent = 0
+        for sym in SYMBOLS:
+            cs = self.closes[sym]
+            n = p["z_n"]
+            if len(cs) < max(n, p["trend_n"]) + 1:
+                continue
+            sma = self._sma(sym, n)
+            sd = self._stdev(sym, n)
+            if sma is None or sd is None or sd <= 0:
+                continue
+            z = (cs[-1] - sma) / sd
+            rsi = self.rsi_val[sym]
+            held = ctx["positions"].get(sym, (0, 0))[0] > 0
+            if held:
+                pnl = self._pnl_frac(ctx, sym)
+                hold = ctx["seq"] - self.entry_seq.get(sym, ctx["seq"])
+                exit_now = (
+                    z >= p["z_exit"]
+                    or (rsi is not None and rsi >= p["rsi_exit"])
+                    or cs[-1] >= sma
+                    or (pnl is not None and pnl <= -p["hard_stop"])
+                    or (pnl is not None and pnl >= p.get("take_profit", 99.0))
+                    or hold >= p["max_hold"]
                 )
-            self.pending[client_id] = (sym, kind, sleeve)
-        return {"type": "reply", "seq": seq, "orders": orders}
+                if exit_now:
+                    o = self._sell_order(ctx, sym)
+                    if o:
+                        orders.append(o)
+            else:
+                trend_ret = self._ret(sym, p["trend_n"])
+                vol_ok = (sd / sma) >= p["min_vol"]
+                if (
+                    z <= p["z_entry"]
+                    and rsi is not None
+                    and rsi <= p["rsi_entry"]
+                    and trend_ret is not None
+                    and trend_ret >= p["trend_min"]
+                    and vol_ok
+                    and self._can_enter(ctx, sym)
+                ):
+                    o = self._buy_order(ctx, sym, spent)
+                    if o:
+                        orders.append(o)
+                        spent += o["amount"]
+        return orders
 
 
-def main():
-    bot = None
+class Breakout(Base):
+    """Donchian breakout with ATR trailing stop and regime filter."""
+
+    def _atr(self, sym, n):
+        cs, hs, ls = self.closes[sym], self.highs[sym], self.lows[sym]
+        if len(cs) < n + 1:
+            return None
+        trs = []
+        for i in range(len(cs) - n, len(cs)):
+            tr = max(hs[i] - ls[i], abs(hs[i] - cs[i - 1]), abs(ls[i] - cs[i - 1]))
+            trs.append(tr)
+        return sum(trs) / n
+
+    def decide(self, ctx):
+        p = self.p
+        self._ingest(ctx)
+        self._track_entries(ctx)
+        orders = []
+        spent = 0
+        for sym in SYMBOLS:
+            cs, hs, ls = self.closes[sym], self.highs[sym], self.lows[sym]
+            need = max(p["chan"], p["regime_n"], p["atr_n"] + 1)
+            if len(cs) < need + 1:
+                continue
+            atr = self._atr(sym, p["atr_n"])
+            if atr is None or atr <= 0:
+                continue
+            held = ctx["positions"].get(sym, (0, 0))[0] > 0
+            if held:
+                pnl = self._pnl_frac(ctx, sym)
+                peak = self.peak_close.get(sym, cs[-1])
+                chan_low = min(ls[-p["exit_chan"] :])
+                exit_now = (
+                    cs[-1] < chan_low
+                    or cs[-1] <= peak - p["atr_mult"] * atr
+                    or (pnl is not None and pnl <= -p["hard_stop"])
+                    or (ctx["seq"] - self.entry_seq.get(sym, ctx["seq"]) >= p["max_hold"])
+                )
+                if exit_now:
+                    o = self._sell_order(ctx, sym)
+                    if o:
+                        orders.append(o)
+            else:
+                chan_high = max(hs[-p["chan"] - 1 : -1])
+                sma_reg = self._sma(sym, p["regime_n"])
+                vol_ok = (atr / cs[-1]) >= p["min_atr_frac"]
+                if (
+                    cs[-1] > chan_high
+                    and sma_reg is not None
+                    and cs[-1] > sma_reg
+                    and vol_ok
+                    and self._can_enter(ctx, sym)
+                ):
+                    o = self._buy_order(ctx, sym, spent)
+                    if o:
+                        orders.append(o)
+                        spent += o["amount"]
+        return orders
+
+
+class Rotation(Base):
+    """Cross-sectional relative strength: hold top-K by trailing return, rebalance periodically."""
+
+    def __init__(self, p):
+        super().__init__(p)
+        self.next_rebal = None
+        self.pending_buys = None
+
+    def decide(self, ctx):
+        p = self.p
+        self._ingest(ctx)
+        self._track_entries(ctx)
+        seq = ctx["seq"]
+        if self.next_rebal is None:
+            self.next_rebal = max(p["lookback"], ctx["start_seq"] + p["lookback"])
+        orders = []
+        # stop-loss check every bar
+        for sym in SYMBOLS:
+            if ctx["positions"].get(sym, (0, 0))[0] > 0:
+                pnl = self._pnl_frac(ctx, sym)
+                peak = self.peak_close.get(sym, 0.0)
+                trail = self.closes[sym][-1] / peak - 1.0 if peak > 0 and self.closes[sym] else 0.0
+                if (pnl is not None and pnl <= -p["hard_stop"]) or trail <= -p["trail_stop"]:
+                    o = self._sell_order(ctx, sym)
+                    if o:
+                        orders.append(o)
+        if orders:
+            return orders
+        if self.pending_buys is not None:
+            buys = self.pending_buys
+            self.pending_buys = None
+            spent = 0
+            for sym in buys:
+                if ctx["positions"].get(sym, (0, 0))[0] > 0:
+                    continue
+                o = self._buy_order(ctx, sym, spent)
+                if o:
+                    orders.append(o)
+                    spent += o["amount"]
+            return orders
+        if seq < self.next_rebal:
+            return []
+        self.next_rebal = seq + p["rebal"]
+        if seq > ctx["last_seq"] - p.get("end_block", 90):
+            return []
+        ranked = []
+        for sym in SYMBOLS:
+            r = self._ret(sym, p["lookback"])
+            sd = self._stdev(sym, 60)
+            vol_ok = sd is not None and self.closes[sym] and (sd / self.closes[sym][-1]) >= p.get("min_vol", 0.0)
+            if r is not None and vol_ok:
+                ranked.append((r, sym))
+        ranked.sort(key=lambda x: (-x[0], x[1]))
+        want = [s for r, s in ranked if r >= p["min_ret"]][: p["top_k"]]
+        sells = []
+        for sym in SYMBOLS:
+            if ctx["positions"].get(sym, (0, 0))[0] > 0 and sym not in want:
+                o = self._sell_order(ctx, sym)
+                if o:
+                    sells.append(o)
+        if sells:
+            self.pending_buys = want
+            return sells
+        spent = 0
+        for sym in want:
+            if ctx["positions"].get(sym, (0, 0))[0] > 0:
+                continue
+            o = self._buy_order(ctx, sym, spent)
+            if o:
+                orders.append(o)
+                spent += o["amount"]
+        return orders
+
+
+class Combo(Base):
+    """Three sleeves sharing one book: trend (state momentum), breakout, mean-reversion.
+
+    One position per symbol, tagged by the sleeve that opened it; exits follow
+    the owning sleeve. Trend sleeve takes a partial profit once per position.
+    """
+
+    def __init__(self, p):
+        super().__init__(p)
+        self.ema_fast = {s: None for s in SYMBOLS}
+        self.ema_slow = {s: None for s in SYMBOLS}
+        self.prev_gap = {s: None for s in SYMBOLS}
+        self.rsi_gain = {s: None for s in SYMBOLS}
+        self.rsi_loss = {s: None for s in SYMBOLS}
+        self.rsi_val = {s: None for s in SYMBOLS}
+        self.prev_close = {s: None for s in SYMBOLS}
+        self.tag = {}
+        self.partial_done = set()
+        self.pyramided = set()
+
+    def _ema(self, price, span, cur):
+        if cur is None:
+            return price
+        k = 2.0 / (span + 1)
+        return cur + k * (price - cur)
+
+    def _rsi_update(self, sym, price):
+        n = 14
+        prev = self.prev_close[sym]
+        self.prev_close[sym] = price
+        if prev is None:
+            return
+        ch = price - prev
+        gain = ch if ch > 0 else 0.0
+        loss = -ch if ch < 0 else 0.0
+        if self.rsi_gain[sym] is None:
+            self.rsi_gain[sym] = gain
+            self.rsi_loss[sym] = loss
+        else:
+            self.rsi_gain[sym] = (self.rsi_gain[sym] * (n - 1) + gain) / n
+            self.rsi_loss[sym] = (self.rsi_loss[sym] * (n - 1) + loss) / n
+        g, l = self.rsi_gain[sym], self.rsi_loss[sym]
+        self.rsi_val[sym] = 50.0 if (g + l) == 0 else 100.0 * g / (g + l)
+
+    def _atr(self, sym, n):
+        cs, hs, ls = self.closes[sym], self.highs[sym], self.lows[sym]
+        if len(cs) < n + 1:
+            return None
+        total = 0.0
+        for i in range(len(cs) - n, len(cs)):
+            total += max(hs[i] - ls[i], abs(hs[i] - cs[i - 1]), abs(ls[i] - cs[i - 1]))
+        return total / n
+
+    def _buy(self, ctx, sym, spent, frac):
+        equity = ctx["equity"]
+        cash = ctx["cash"] - spent
+        if cash < MIN_NOTIONAL:
+            return None
+        held_val = 0
+        pos = ctx["positions"].get(sym)
+        if pos and pos[0] > 0:
+            bar = ctx["latest"][sym]
+            held_val = pos[0] * bar["c"] * 10**QUOTE_SCALE // 10 ** (QTY_SCALE + PRICE_SCALE)
+        room = int(equity * 0.49) - held_val
+        notional = min(int(equity * frac), room, cash)
+        if notional < MIN_NOTIONAL:
+            return None
+        return {"side": "buy", "symbol": sym, "amount": notional, "bps": self.p["max_slip_bps"]}
+
+    def decide(self, ctx):
+        p = self.p
+        self._ingest(ctx)
+        # drop tags for closed positions
+        for sym in list(self.tag):
+            if ctx["positions"].get(sym, (0, 0))[0] <= 0:
+                del self.tag[sym]
+                self.partial_done.discard(sym)
+                self.pyramided.discard(sym)
+                self.cooldown_until[sym] = ctx["seq"] + p["cooldown"]
+        self._track_entries(ctx)
+        for sym in SYMBOLS:
+            if self.closes[sym]:
+                price = self.closes[sym][-1]
+                self.ema_fast[sym] = self._ema(price, p["t_fast"], self.ema_fast[sym])
+                self.ema_slow[sym] = self._ema(price, p["t_slow"], self.ema_slow[sym])
+                self._rsi_update(sym, price)
+        orders = []
+        # --- exits ---
+        for sym in SYMBOLS:
+            pos = ctx["positions"].get(sym)
+            if not pos or pos[0] <= 0:
+                continue
+            cs = self.closes[sym]
+            if not cs:
+                continue
+            tag = self.tag.get(sym, "trend")
+            pnl = self._pnl_frac(ctx, sym)
+            peak = self.peak_close.get(sym, cs[-1])
+            trail = cs[-1] / peak - 1.0 if peak > 0 else 0.0
+            hold = ctx["seq"] - self.entry_seq.get(sym, ctx["seq"])
+            exit_now = False
+            partial_now = False
+            if tag == "trend":
+                gap = self.ema_fast[sym] - self.ema_slow[sym]
+                prev = self.prev_gap[sym]
+                trail_lim = p["t_trail"]
+                if pnl is not None and pnl >= p["t_tighten_at"]:
+                    trail_lim = p["t_trail_tight"]
+                if (
+                    pnl is not None
+                    and pnl >= p["t_partial_at"]
+                    and sym not in self.partial_done
+                    and pos[0] >= 2
+                ):
+                    partial_now = True
+                cross_down = prev is not None and prev > 0 and gap <= 0
+                exit_now = (
+                    (cross_down and p.get("t_cross_exit", True))
+                    or trail <= -trail_lim
+                    or (pnl is not None and pnl <= -p["t_hard_stop"])
+                    or hold >= p["t_max_hold"]
+                )
+            elif tag == "breakout":
+                atr = self._atr(sym, 14)
+                exit_now = (
+                    (atr is not None and cs[-1] <= peak - p["b_atr_mult"] * atr)
+                    or (pnl is not None and pnl <= -p["b_hard_stop"])
+                    or hold >= p["b_max_hold"]
+                )
+            else:  # meanrev
+                sma = self._sma(sym, p["m_z_n"])
+                sd = self._stdev(sym, p["m_z_n"])
+                z = (cs[-1] - sma) / sd if (sma is not None and sd) else None
+                rsi = self.rsi_val[sym]
+                soft_exit = (
+                    (z is not None and z >= p["m_z_exit"])
+                    or (rsi is not None and rsi >= p["m_rsi_exit"])
+                    or (sma is not None and cs[-1] >= sma)
+                )
+                # v2: a soft (reversion-complete) exit only fires once the
+                # position is at least m_exit_min_pnl above water, so a
+                # flat reversion does not bleed the round-trip cost;
+                # hard stop, take-profit and max hold always fire.
+                if soft_exit and pnl is not None and pnl < p.get("m_exit_min_pnl", -99.0):
+                    soft_exit = False
+                exit_now = (
+                    soft_exit
+                    or (pnl is not None and pnl >= p.get("m_take_profit", 99.0))
+                    or (pnl is not None and pnl <= -p["m_hard_stop"])
+                    or hold >= p["m_max_hold"]
+                )
+            if exit_now:
+                o = self._sell_order(ctx, sym)
+                if o:
+                    orders.append(o)
+            elif partial_now:
+                half = pos[0] // 2
+                if half > 0:
+                    orders.append(
+                        {"side": "sell", "symbol": sym, "amount": half, "bps": p["max_slip_bps"]}
+                    )
+                    self.partial_done.add(sym)
+            elif (
+                tag == "trend"
+                and pnl is not None
+                and pnl >= p.get("t_pyramid_at", 99.0)
+                and sym not in self.pyramided
+                and ctx["seq"] <= ctx["last_seq"] - p["end_block"]
+            ):
+                gap = self.ema_fast[sym] - self.ema_slow[sym]
+                if gap > 0:
+                    o = self._buy(ctx, sym, 0, p.get("t_pyramid_size", 0.0))
+                    if o:
+                        orders.append(o)
+                        self.pyramided.add(sym)
+        # --- entries ---
+        spent = 0
+        held = sum(1 for s in SYMBOLS if ctx["positions"].get(s, (0, 0))[0] > 0)
+        sold_syms = {o["symbol"] for o in orders if o["side"] == "sell"}
+        for sym in SYMBOLS:
+            cs = self.closes[sym]
+            if len(cs) < 241:
+                self.prev_gap[sym] = (
+                    self.ema_fast[sym] - self.ema_slow[sym]
+                    if self.ema_fast[sym] is not None and self.ema_slow[sym] is not None
+                    else None
+                )
+                continue
+            gap = self.ema_fast[sym] - self.ema_slow[sym]
+            if (
+                ctx["positions"].get(sym, (0, 0))[0] <= 0
+                and sym not in sold_syms
+                and held < p["max_positions"]
+                and ctx["seq"] <= ctx["last_seq"] - p["end_block"]
+                and ctx["seq"] > self.cooldown_until[sym]
+            ):
+                sd60 = self._stdev(sym, 60)
+                vol_frac = (sd60 / cs[-1]) if (sd60 is not None and cs[-1] > 0) else 0.0
+                r120 = self._ret(sym, 120)
+                r240 = self._ret(sym, 240)
+                sma240 = self._sma(sym, 240)
+                o = None
+                tag = None
+                # trend sleeve
+                if (
+                    gap > 0
+                    and r120 is not None
+                    and r120 >= p["t_ret120_min"]
+                    and r240 is not None
+                    and r240 >= p["t_ret240_min"]
+                    and vol_frac >= p["t_min_vol"]
+                    and (not p.get("t_regime") or (sma240 is not None and cs[-1] > sma240))
+                ):
+                    o = self._buy(ctx, sym, spent, p["t_size"])
+                    tag = "trend"
+                # breakout sleeve
+                if o is None:
+                    atr = self._atr(sym, 14)
+                    chan_high = max(self.highs[sym][-p["b_chan"] - 1 : -1])
+                    if (
+                        cs[-1] > chan_high
+                        and atr is not None
+                        and (atr / cs[-1]) >= p["b_min_atr_frac"]
+                        and sma240 is not None
+                        and cs[-1] > sma240
+                    ):
+                        o = self._buy(ctx, sym, spent, p["b_size"])
+                        tag = "breakout"
+                # mean-reversion sleeve
+                if o is None:
+                    sma = self._sma(sym, p["m_z_n"])
+                    sd = self._stdev(sym, p["m_z_n"])
+                    rsi = self.rsi_val[sym]
+                    if sma is not None and sd:
+                        z = (cs[-1] - sma) / sd
+                        if (
+                            z <= p["m_z_entry"]
+                            and rsi is not None
+                            and rsi <= p["m_rsi_entry"]
+                            and r240 is not None
+                            and r240 >= p["m_trend_min"]
+                            and vol_frac >= p["m_min_vol"]
+                        ):
+                            o = self._buy(ctx, sym, spent, p["m_size"])
+                            tag = "meanrev"
+                if o is not None:
+                    orders.append(o)
+                    spent += o["amount"]
+                    self.tag[sym] = tag
+                    held += 1
+            self.prev_gap[sym] = gap
+        return orders
+
+
+DEFAULTS = {
+    "momentum": {
+        "fast": 12,
+        "slow": 48,
+        "ret_short": 30,
+        "ret_short_min": 0.0015,
+        "ret_long": 240,
+        "ret_long_min": 0.0,
+        "trail_stop": 0.008,
+        "hard_stop": 0.006,
+        "max_hold": 360,
+        "size_frac": 0.30,
+        "max_positions": 2,
+        "cooldown": 15,
+        "end_block": 90,
+        "max_slip_bps": 60,
+    },
+    "meanrev": {
+        "z_n": 60,
+        "z_entry": -1.8,
+        "z_exit": -0.2,
+        "rsi_n": 14,
+        "rsi_entry": 38.0,
+        "rsi_exit": 55.0,
+        "trend_n": 240,
+        "trend_min": -0.01,
+        "min_vol": 0.0015,
+        "hard_stop": 0.007,
+        "max_hold": 180,
+        "size_frac": 0.25,
+        "max_positions": 2,
+        "cooldown": 15,
+        "end_block": 90,
+        "max_slip_bps": 60,
+    },
+    "breakout": {
+        "chan": 90,
+        "exit_chan": 30,
+        "atr_n": 14,
+        "atr_mult": 2.0,
+        "min_atr_frac": 0.0006,
+        "regime_n": 240,
+        "hard_stop": 0.008,
+        "max_hold": 480,
+        "size_frac": 0.30,
+        "max_positions": 2,
+        "cooldown": 15,
+        "end_block": 90,
+        "max_slip_bps": 60,
+    },
+}
+
+CLASSES = {
+    "momentum": Momentum,
+    "meanrev": MeanRev,
+    "breakout": Breakout,
+    "rotation": Rotation,
+    "combo": Combo,
+}
+
+DEFAULTS["combo"] = {
+    "t_fast": 20,
+    "t_slow": 80,
+    "t_ret120_min": 0.005,
+    "t_ret240_min": 0.005,
+    "t_min_vol": 0.002,
+    "t_regime": True,
+    "t_trail": 0.015,
+    "t_tighten_at": 0.015,
+    "t_trail_tight": 0.006,
+    "t_partial_at": 0.015,
+    "t_hard_stop": 0.01,
+    "t_max_hold": 720,
+    "t_size": 0.40,
+    "b_chan": 240,
+    "b_atr_mult": 4.0,
+    "b_min_atr_frac": 0.0008,
+    "b_hard_stop": 0.008,
+    "b_max_hold": 480,
+    "b_size": 0.30,
+    "m_z_n": 60,
+    "m_z_entry": -2.1,
+    "m_z_exit": -0.2,
+    "m_rsi_entry": 38.0,
+    "m_rsi_exit": 55.0,
+    "m_trend_min": -0.01,
+    "m_min_vol": 0.0025,
+    "m_hard_stop": 0.007,
+    "m_max_hold": 180,
+    "m_size": 0.25,
+    "max_positions": 3,
+    "cooldown": 15,
+    "end_block": 90,
+    "max_slip_bps": 60,
+}
+
+DEFAULTS["rotation"] = {
+    "lookback": 240,
+    "rebal": 60,
+    "top_k": 2,
+    "min_ret": 0.0,
+    "min_vol": 0.0,
+    "hard_stop": 0.01,
+    "trail_stop": 0.015,
+    "size_frac": 0.40,
+    "max_positions": 2,
+    "cooldown": 0,
+    "end_block": 90,
+    "max_slip_bps": 60,
+}
+
+STRATEGY_CLS = Combo
+PARAMS = {'b_atr_mult': 4.0, 'b_chan': 100000, 'b_hard_stop': 0.008, 'b_max_hold': 480, 'b_min_atr_frac': 0.0008, 'b_size': 0.3, 'cooldown': 5, 'end_block': 90, 'm_hard_stop': 0.007, 'm_max_hold': 120, 'm_min_vol': 0.0025, 'm_rsi_entry': 38.0, 'm_rsi_exit': 55.0, 'm_size': 0.35, 'm_trend_min': -0.02, 'm_z_entry': -1.8, 'm_z_exit': -0.2, 'm_z_n': 60, 'max_positions': 3, 'max_slip_bps': 60, 't_cross_exit': False, 't_fast': 20, 't_hard_stop': 0.01, 't_max_hold': 480, 't_min_vol': 0.002, 't_partial_at': 0.02, 't_pyramid_at': 0.008, 't_pyramid_size': 0.2, 't_regime': False, 't_ret120_min': 0.005, 't_ret240_min': 0.0, 't_size': 0.45, 't_slow': 80, 't_tighten_at': 99.0, 't_trail': 0.008, 't_trail_tight': 0.006, 'm_exit_min_pnl': 0.002}
+
+
+def _run(strategy_cls, params):
+    strat = strategy_cls(params)
+    latest = {}
+    counter = [0]
+    inp = sys.stdin.buffer
     out = sys.stdout
-    for line in sys.stdin:
-        line = line.strip()
+    while True:
+        raw = inp.readline()
+        if not raw:
+            break
+        line = raw.strip()
         if not line:
             continue
-        try:
-            msg = json.loads(line)
-        except ValueError:
-            continue  # a malformed line must not kill the bot
-        if not isinstance(msg, dict):
-            continue
+        msg = json.loads(line.decode("utf-8"))
         kind = msg.get("type")
         if kind == "hello":
-            try:
-                bot = ComboBot(msg)
-            except (KeyError, TypeError, ValueError):
-                bot = None
-        elif kind == "batch":
-            if bot is None:
-                continue
-            try:
-                reply = bot.decide(msg)
-            except Exception:
-                # Last-resort guard: still answer the batch (one reply
-                # per batch is a hard protocol rule) with no orders.
-                try:
-                    seq = int(msg.get("seq", 0))
-                except (TypeError, ValueError):
-                    seq = 0
-                reply = {"type": "reply", "seq": seq, "orders": []}
-            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
-            out.flush()
-        elif kind == "done":
+            continue
+        if kind == "done":
             break
+        if kind != "batch":
+            continue
+        bars = {}
+        for b in msg["bars"]:
+            bar = {
+                "symbol": b["symbol"],
+                "t": b["t"],
+                "o": int(b["o"]),
+                "h": int(b["h"]),
+                "l": int(b["l"]),
+                "c": int(b["c"]),
+                "o_depth": [int(x) for x in b["o_depth"]],
+                "c_depth": [int(x) for x in b["c_depth"]],
+            }
+            bars[b["symbol"]] = bar
+            latest[b["symbol"]] = bar
+        acct = msg["account"]
+        positions = {}
+        for p in acct["positions"]:
+            positions[p["symbol"]] = (int(p["qty"]), int(p["cost_quote_units"]))
+        ctx = {
+            "seq": msg["seq"],
+            "t": msg["t"],
+            "bars": bars,
+            "fills": msg["fills"],
+            "cash": int(acct["cash_quote_units"]),
+            "equity": int(acct["equity_quote_units"]),
+            "positions": positions,
+            "latest": dict(latest),
+            "last_seq": TOTAL_BARS - 1,
+            "start_seq": 0,
+        }
+        orders = strat.decide(ctx) or []
+        wire = []
+        for o in orders[:16]:
+            counter[0] += 1
+            cid = "o%d" % counter[0]
+            if o["side"] == "buy":
+                wire.append(
+                    {
+                        "side": "buy",
+                        "client_id": cid,
+                        "symbol": o["symbol"],
+                        "notional_quote_units": str(int(o["amount"])),
+                        "max_slippage_bps": int(o["bps"]),
+                    }
+                )
+            else:
+                wire.append(
+                    {
+                        "side": "sell",
+                        "client_id": cid,
+                        "symbol": o["symbol"],
+                        "qty": str(int(o["amount"])),
+                        "max_slippage_bps": int(o["bps"]),
+                    }
+                )
+        out.write(json.dumps({"type": "reply", "seq": msg["seq"], "orders": wire}, separators=(",", ":")) + "\n")
+        out.flush()
 
 
 if __name__ == "__main__":
-    main()
+    _run(STRATEGY_CLS, PARAMS)
